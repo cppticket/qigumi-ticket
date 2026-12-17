@@ -1,0 +1,217 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPOSITORY: Hanzzkj652/qigumi-ticket
+  PYTHON_VERSION: "3.11"
+  RELEASE_CATEGORY: qigumi-ticket
+
+jobs:
+  build-seed:
+    name: Build Linux x64 and create distribution release
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.create_release.outputs.release_id }}
+    steps:
+      - name: Checkout source at the pushed tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: main
+          token: ${{ secrets.QIGUMI_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install Linux build tools and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ ccache patchelf
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install nuitka ordered-set zstandard
+
+      - name: Build Linux x64
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python build.py
+
+      - name: Create distribution release and upload Linux x64
+        id: create_release
+        env:
+          RELEASE_URL: ${{ secrets.RELEASE_URL }}
+          RELEASE_API_KEY: ${{ secrets.RELEASE_API_KEY }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_URL" || { echo "Missing RELEASE_URL secret" >&2; exit 1; }
+          test -n "$RELEASE_API_KEY" || { echo "Missing RELEASE_API_KEY secret" >&2; exit 1; }
+          artifact="dist/qigumi-ticket-linux-x64"
+          test -f "$artifact" || { echo "Build output not found: $artifact" >&2; exit 1; }
+          chmod +x "$artifact"
+          notes="qigumi-ticket $RELEASE_VERSION. 下载地址：${RELEASE_URL%/}"
+          response="$RUNNER_TEMP/create-release.json"
+          status=$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            -X POST "${RELEASE_URL%/}/api/ci/releases" \
+            -H "X-API-Key: $RELEASE_API_KEY" \
+            -F "version=$RELEASE_VERSION" \
+            -F "title=$RELEASE_VERSION" \
+            -F "category=$RELEASE_CATEGORY" \
+            -F "notes=$notes" \
+            -F "files=@$artifact")
+          if [ "$status" = "201" ]; then
+            release_id=$(jq -er '.release.id' "$response")
+          elif [ "$status" = "409" ]; then
+            releases="$RUNNER_TEMP/releases.json"
+            curl --fail-with-body --show-error --silent --retry 10 --retry-all-errors --retry-delay 5 \
+              "${RELEASE_URL%/}/api/releases" -o "$releases"
+            release_id=$(jq -r --arg version "$RELEASE_VERSION" --arg category "$RELEASE_CATEGORY" \
+              '.releases[] | select(.version == $version and .category == $category) | .id' "$releases" | head -n 1)
+            test -n "$release_id" || { echo "Existing release was not found" >&2; exit 1; }
+            if ! jq -e --arg id "$release_id" \
+              '.releases[] | select(.id == $id) | any(.artifacts[]?; .filename == "qigumi-ticket-linux-x64")' \
+              "$releases" >/dev/null; then
+              curl --fail-with-body --show-error --silent \
+                -X POST "${RELEASE_URL%/}/api/admin/releases/$release_id/artifacts" \
+                -H "X-API-Key: $RELEASE_API_KEY" -F "files=@$artifact"
+            fi
+          else
+            echo "Release API returned HTTP $status" >&2
+            cat "$response" >&2 || true
+            exit 1
+          fi
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+  build-and-upload:
+    name: Build and upload ${{ matrix.label }}
+    needs: build-seed
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-latest
+            output_name: qigumi-ticket-x64.exe
+            artifact_name: qigumi-ticket-windows-x64.exe
+          - label: Windows ARM64
+            runner: windows-11-arm
+            output_name: qigumi-ticket-arm64.exe
+            artifact_name: qigumi-ticket-windows-arm64.exe
+          - label: Linux ARM64
+            runner: ubuntu-24.04-arm
+            output_name: qigumi-ticket-linux-arm64
+            artifact_name: qigumi-ticket-linux-arm64
+          - label: macOS Intel
+            runner: macos-15-intel
+            output_name: qigumi-ticket-macos-x64
+            artifact_name: qigumi-ticket-macos-x64
+          - label: macOS Apple Silicon
+            runner: macos-15
+            output_name: qigumi-ticket-macos-arm64
+            artifact_name: qigumi-ticket-macos-arm64
+    steps:
+      - name: Checkout source at the pushed tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: main
+          token: ${{ secrets.QIGUMI_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install nuitka ordered-set zstandard
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ ccache patchelf
+
+      - name: Verify macOS compiler
+        if: runner.os == 'macOS'
+        run: xcode-select --print-path
+
+      - name: Build binary
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python build.py
+
+      - name: Rename output and upload to distribution release
+        env:
+          RELEASE_URL: ${{ secrets.RELEASE_URL }}
+          RELEASE_API_KEY: ${{ secrets.RELEASE_API_KEY }}
+          RELEASE_ID: ${{ needs.build-seed.outputs.release_id }}
+          OUTPUT_NAME: ${{ matrix.output_name }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_ID" || { echo "Missing distribution release ID" >&2; exit 1; }
+          source_path="dist/$OUTPUT_NAME"
+          target_path="dist/$ARTIFACT_NAME"
+          test -f "$source_path" || { echo "Build output not found: $source_path" >&2; exit 1; }
+          if [ "$source_path" != "$target_path" ]; then mv "$source_path" "$target_path"; fi
+          if [ "${{ runner.os }}" != "Windows" ]; then chmod +x "$target_path"; fi
+
+          releases="$RUNNER_TEMP/releases.json"
+          curl --fail-with-body --show-error --silent --retry 10 --retry-all-errors --retry-delay 5 \
+            "${RELEASE_URL%/}/api/releases" -o "$releases"
+          if jq -e --arg id "$RELEASE_ID" --arg filename "$ARTIFACT_NAME" \
+            '.releases[] | select(.id == $id) | any(.artifacts[]?; .filename == $filename)' \
+            "$releases" >/dev/null; then
+            echo "$ARTIFACT_NAME is already attached; skipping duplicate upload"
+            exit 0
+          fi
+          curl --fail-with-body --show-error --silent --retry 10 --retry-all-errors --retry-delay 5 \
+            -X POST "${RELEASE_URL%/}/api/admin/releases/$RELEASE_ID/artifacts" \
+            -H "X-API-Key: $RELEASE_API_KEY" -F "files=@$target_path"
+
+  publish-github-release:
+    name: Publish GitHub release notes only
+    needs: [build-seed, build-and-upload]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create or update metadata-only GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_URL: ${{ secrets.RELEASE_URL }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes="qigumi-ticket $RELEASE_VERSION. 下载地址：${RELEASE_URL%/}"
+          if gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            while IFS= read -r asset; do
+              [ -z "$asset" ] || gh release delete-asset "$RELEASE_VERSION" "$asset" \
+                --repo "$GITHUB_REPOSITORY" --yes
+            done < <(gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name')
+            gh release edit "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_VERSION" --notes "$notes"
+          else
+            gh release create "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_VERSION" --notes "$notes" --latest
+          fi
